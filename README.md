@@ -2,30 +2,27 @@
 
 **English** | [中文](README.zh-CN.md)
 
-A small spatial world model I built from scratch and trained on a laptop, to understand how models like
-World Labs' [Atlas](https://www.worldlabs.ai/blog/atlas) work.
+A small spatial world model I build from scratch and train on a laptop, to understand how models like
+World Labs' Atlas work. **v5** rebuilds it from zero following the public
+[Atlas technical report](https://arxiv.org/abs/2612.12474): everything except the dataset follows the report.
 
-**posed RGB-D views → Plücker camera rays → multi-view Transformer → rectified flow in latent space →
-autoregressive novel views → spatial memory + 3D cache → fused point cloud**
+**one long token sequence of posed views → one Transformer (global + local layers, RoPE + RICE) →
+FLUX.2 latents, x-prediction flow → hierarchical generation from a KV cache → scale anchors → Atlas-3D depth + Gaussians →
+8-step distillation**
 
-Give it one photo of a room it has never seen, then walk around with WASD: every step it generates the new view
-(RGB + depth), writes it back into memory, and the explored room slowly turns into a 3D point cloud.
+Give it one photo of a room it has never seen; it generates the views along a camera path, and every finished view
+becomes context for the next ones.
 
-![demo](assets/demo_en.gif)
-
-Full demo video (68 s, 3 scenes): [assets/demo_en.mp4](assets/demo_en.mp4). In each frame the big panel is the
-generated view; on the right are the ground truth (never shown to the model), the 3D cache (what the model already
-knows about this view), the generated depth, and a top-down map of the fused points.
+![v5 rollout](assets/v5_rollout.gif)
 
 > [!NOTE]
-> This is a personal project for working through ideas and studying the architecture. It is independent and not
-> affiliated with World Labs. Atlas has no public paper or code, so the design here follows common practice in the
-> field and is my best guess, not their implementation.
+> This is a personal project for studying the architecture. It is independent and not affiliated with World Labs.
+> v5 implements the design described in the Atlas report as I read it; the data and scale are mine.
 >
-> Everything was done on one laptop (RTX 4060, 8 GB VRAM): the data is simple procedurally generated rooms and the
-> whole training budget is about 5 GPU-hours. At this scale the results are limited — 128×128, unseen areas often
-> turn into blobs, objects deform, and real photos are out of reach. I can't promise anything about output quality;
-> the point was to implement the key ideas end to end and measure what each one actually contributes.
+> Everything runs on one laptop (RTX 4060, 8 GB VRAM): procedurally generated rooms, 39.4M parameters, ~9 GPU-hours for
+> the four training phases. At this scale the results are limited — unseen areas are invented and often wrong, textures
+> drift, and real photos are out of reach. **v5 is more faithful to Atlas, but on this budget it scores lower than v4**
+> (see Results). The point is to implement each idea end to end and measure what it contributes.
 
 ## Quick start
 
@@ -37,148 +34,171 @@ python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements.txt
 ```
 
-(On Linux / macOS use `.venv/bin/python`.) Needs an NVIDIA GPU.
+(On Linux / macOS use `.venv/bin/python`.) Needs an NVIDIA GPU with 8 GB.
 
-Download `mini-world-model-128-cache.pt` (~70 MB, world model + autoencoder) from
-[Releases](https://github.com/lyk555/mini-world-model/releases) and put it at `runs/latent128_cache/ema.pt`. Then:
-
-```bash
-.venv/Scripts/python explore.py              # start from one photo of an unseen room
-.venv/Scripts/python explore.py --imagine    # no photo at all, the model imagines the room
-```
-
-Keys: **W/S** or **↑/↓** move · **A/D** or **←/→** turn 15° · **Q/E** strafe · **R/F** look up/down ·
-**G** toggle ground truth · **N** new room · **P** save the point cloud as `.ply` · **Esc** quit
-
-Each step takes about 0.35 s on my laptop. Try looking around once, walking away, then coming back — the room
-should still look the way you left it.
+v5 uses the frozen FLUX.2 autoencoder. Download `config.json` and `diffusion_pytorch_model.safetensors` from the `vae`
+folder of [black-forest-labs/FLUX.2-klein-4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) (Apache-2.0)
+into `runs/flux2_vae/`. Then download the v5 checkpoints from
+[Releases](https://github.com/lyk555/mini-world-model/releases): `v5-3d.pt` → `runs/v5_3d/ema.pt` (world model +
+Atlas-3D heads) and, optionally, `v5-distill.pt` → `runs/v5_distill/ema.pt` (8-step student).
 
 ```bash
-.venv/Scripts/python rollout.py --seed 7 --inputs 3   # offline rollout vs ground truth, GIF + .ply + PSNR
+.venv/Scripts/python rollout.py --ckpt runs/v5_3d/ema.pt --seed 7 --inputs 1   # 103-frame rollout vs ground truth
+.venv/Scripts/python explore.py --ckpt runs/v5_3d/ema.pt                       # walk around with WASD
+.venv/Scripts/python explore.py --ckpt runs/v5_distill/ema.pt                  # faster (8 steps), flatter images, no depth
 ```
 
-Open [`viewer.html`](viewer.html) in a browser and drop the two `.ply` files in to compare the generated 3D world with
-the real one.
+`rollout.py` writes a GIF (ground truth | generated), per-frame PSNR, and with the Atlas-3D checkpoint also depth maps
+and the Gaussians (`gaussians.npz`). Keys in `explore.py`: **W/S** move · **A/D** turn · **Q/E** strafe · **R/F**
+look up/down · **G** ground truth · **N** new room · **P** save `.ply` · **Esc** quit. Interactively one view is generated
+at a time: ~2.5 s per step with `v5_3d` (including its depth for the map), ~0.3 s with the distilled student, which has
+no depth head (the map then shows nothing useful).
 
-## How it works
+The v4 model (128 px, 3D cache) still works: `explore.py --ckpt runs/latent128_cache/ema.pt`, see
+[the v4 section](#earlier-versions-v2v4).
 
-<p align="center"><img src="assets/pipeline_en.svg" width="900" alt="pipeline"></p>
+## How v5 works
 
-**1. Data: random rooms rendered on the GPU** (`miniatlas/scene.py`). Each sample is a room with random size,
-patterned walls/floor (stripes, checkers, paintings, rugs), 2–8 boxes and spheres, and a point light with shadows.
-Everything is ray-cast analytically in PyTorch, so RGB, depth and camera poses are exact. With `torch.compile` it
-renders ~2000 views/s at 128×128, faster than training consumes them, so every batch is a brand-new world and the
-model can't memorize anything. Having exact ground truth also means every change can be measured.
+**Data** (`miniatlas/scene.py`, `miniatlas/data5.py`) — the only part that does not follow Atlas. Random rooms are
+ray-cast on the GPU with exact RGB, depth and poses. A camera walks 96 frames through each room; training sequences
+are picked as in Atlas: covisibility between frames (depth reprojection), edges where 0 < covisibility ≤ 0.5, and a
+random depth-first walk over that graph.
 
-**2. Latent space** (`miniatlas/autoencoder.py`). A small conv autoencoder compresses each 128×128 RGB-D view into a
-32×32×8 latent (~34 dB PSNR). Diffusion runs on latents, so the 128 px model has the same token count as my first
-64 px pixel-space model.
+**Latents** (`miniatlas/vae5.py`). The frozen FLUX.2 autoencoder turns a 256×256 image into 16×16×128 (8× down,
+2×2 patches folded into channels, normalised with the VAE's batch-norm statistics). One latent pixel is one token,
+so a view is 256 tokens.
 
-**3. Camera as geometry, not text** (`miniatlas/camera.py`). Every pixel gets its Plücker ray `(d, o × d)` as six
-extra channels. All rays are expressed in a gravity-aligned frame under the target camera (origin on the floor below
-it, z along its heading, y up): invariant to where you stand and which way you face, but height and pitch are kept.
+**One sequence, one Transformer** (`miniatlas/model5.py`). A single-stream DiT with parallel attention/MLP layers,
+adaLN modulation, GQA, QK-norm and zero-init; 12 layers of width 512. Global layers attend over the whole sequence,
+local layers only within a view; they alternate, and only global layers need a KV cache.
 
-**4. Multi-view diffusion Transformer** (`miniatlas/model.py`, `miniatlas/flow.py`). The noisy target view and up to
-four context views go into one sequence with full attention. There is no frame-index embedding — the context is an
-unordered set whose only notion of position is the rays, which is what "spatial context" means here. Target views
-use fine patches (256 tokens), context views coarse ones (64 tokens each). adaLN-Zero, QK-norm, rectified flow,
-20-step Euler sampling, CFG 1.5. Context views get random noise during training (and the model is told how much),
-so it learns not to trust its own slightly-wrong outputs blindly.
+**Camera in attention** (`model5.py`). Each 128-d head is split 28/40/40 for RoPE over (frame, row, column) plus
+20 channels of RICE: queries and keys are expressed in the local frame of their pixel's ray, so attention depends only
+on relative camera poses. Moving or rotating the whole scene changes the output by 1.1e-6 (relative, fp32;
+`outputs/v5_data/checks.py`). A null camera (S = diag(1,1,1,−1)) replaces the pose 10% of the time, which enables
+camera CFG (2.5) at sampling.
 
-**5. Spatial memory** (`miniatlas/world.py`). Every observed or generated view is stored with its pose. To pick the
-context for a new camera, each stored frame's depth is lifted to 3D, projected into the new camera, and the four
-frames that cover the view best are used. Context is chosen by *where*, not *when*.
+**Training** (`train5.py`, `miniatlas/flow5.py`). Teacher forcing: the same sequence twice, clean then noisy; the k-th
+noisy view sees the k−1 clean views before it and itself, so one forward pass trains every context length.
+x-prediction with 1/t² weighting, shifted logit-normal noise levels, t = 1 with p = 0.1. Four phases as in the report:
+single images (3k steps) → 16 views (20k) → + scale anchors (8k) → 32 views with LR decay (5k).
 
-**6. Explicit 3D cache** (`miniatlas/cache.py`). This was the change that mattered most. All real photos and the 12
-most relevant generated frames are unprojected with their depth and splatted into the new camera with a z-buffer.
-That gives a partial image of what is already known (RGB + depth + coverage mask, holes where nothing was seen),
-which is fed to the target tokens through a zero-initialized layer. Things that were already seen get carried over
-geometrically, and the model only has to fill the holes. Same idea as the 3D cache in GEN3C.
+**Inference** (`miniatlas/world5.py`). Every finished view is written once into the KV cache; a new view reads it and
+never recomputes the past. Cached and training-time predictions agree to 7.1e-7. The default order is hierarchical:
+about every 8th frame is a keyframe, generated first in bit-reversal order; then the segments between keyframes are
+filled in parallel, each seeing all keyframes and its own earlier views.
 
-<p align="center"><img src="assets/training_preview.png" width="760"><br>
-<sub>Training preview. Each row: 4 context views (grey = none) | 3D cache | target | generated | target depth |
-generated depth. Row 1 has no context at all, so it is pure imagination.</sub></p>
+**Scale anchors** (`data5.py`, `model5.py`). One photo can't tell a small near room from a big far one. Up to 16
+pixels of an input become extra tokens carrying their ray and log depth; scenes are rescaled by 2^U(−3,3) in training
+so the model must read the scale from the anchors.
+
+**Atlas-3D** (`miniatlas/atlas3d.py`, `train3d.py`). Post-training adds depth tokens after the image tokens; heads read
+log-depth, a confidence and per-pixel Gaussian parameters, which a small differentiable splatting renderer
+(`miniatlas/splat.py`, my own, not gsplat) turns into images. Trained with scheduled sampling on its own depth and a
+rendering loss on held-out views.
+
+**Distillation** (`distill5.py`). DMD with self-generated rollouts: the student generates sequences with an 8-step
+sampler from its own history; a frozen teacher (with CFG) and a critic tell it where it differs. No adversarial head.
 
 ## Results
 
-The test: give the model 1 or 3 photos of a room it has never seen, then let it generate 103 frames on its own
-along a fixed path — spin 360°, walk 40 steps, walk back — and compare every frame with the real render.
-By the walk back, dozens of frames in memory are the model's own output, so this is where drift shows.
+Same test as before: 1 or 3 photos of a room the model has never seen, then 103 generated frames along a fixed path —
+spin 360°, walk 40 steps, walk back — each compared with the true render. 6 rooms; PSNR at 128×128 for all versions.
 
-<p align="center"><img src="assets/cache_comparison.png" width="900"><br>
-<sub>Same rooms, same path. Odd rows: v2 (spatial memory only). Even rows: v4 (with the 3D cache).
-Each pair is ground truth | generated, at frames 30 / 50 / 70 / 90 / 102.</sub></p>
+<p align="center"><img src="assets/phase_psnr.png" width="900"></p>
 
-<p align="center"><img src="assets/rollout_psnr.png" width="900"></p>
+v5 is 2–4 dB below v4. My reading: v4 has an explicit 3D cache that reprojects what was already seen, a strong
+geometric shortcut; v5, like Atlas, keeps memory only in attention, and with 39M parameters and synthetic data it
+doesn't recall rooms that precisely. v5 colours are also over-saturated (mean saturation 0.45–0.52 vs 0.40 for the
+truth), likely from camera CFG 2.5.
 
-<p align="center"><img src="assets/phase_psnr.png" width="900"><br>
-<sub>v2: 128 px latent model with spatial memory. v3: v2 fine-tuned on its own regenerated frames (self-forcing).
-v4: v2 fine-tuned with the 3D cache. Self-forcing didn't help; the 3D cache mostly pays off on the walk back,
-where the model returns to places it has already generated.</sub></p>
+<p align="center"><img src="assets/v5_ablation.png" width="900"><br>
+<sub>Left: the Atlas design choices do help. Generating in hierarchical order beats a sliding window (24 views, in
+order) by 2.5 dB on the walk back; scale anchors help most on the walk. Right: v5 after each training phase.</sub></p>
 
-With a single photo most of the room has never been seen, so the model invents something plausible but different
-(a box becomes a painting) and PSNR counts that as an error — the 1-photo numbers are lower for that reason.
+<p align="center"><img src="assets/v5_context.png" width="900"><br>
+<sub>More context, better views: PSNR of the k-th view given the true previous views (end-of-training previews).</sub></p>
 
-<p align="center"><img src="assets/training_curves.png" width="900"><br>
-<sub>Left: the autoencoder reaches ~34 dB reconstruction PSNR in 8k steps. Right: world-model loss; the two
-fine-tunes start from the v2 checkpoint at step 30k (their losses aren't directly comparable — v3 sees harder
-context, v4 gets extra input).</sub></p>
+<p align="center"><img src="assets/v5_latency.png" width="900"><br>
+<sub>Time per view (50 steps × 2 for CFG). With the KV cache it stays ~2.3 s; recomputing 31 context views takes 70 s
+(29.9×).</sub></p>
+
+**Atlas-3D** (6 rooms, 1 photo): depth from the generated views has AbsRel 0.39 (δ<1.25: 45%) against the true room, and Gaussians built from every 4th view reach 12.2 dB at the views left out (14.4 dB against the generated views themselves). Much of that is the generator's error: run on the true views, the same head gives AbsRel 0.29 (δ<1.25: 53%) and 17.5 dB — still a rough 3D head. (The 3D post-training previews, ~0.05 AbsRel, use true depth as context and are optimistic.)
+
+**Distillation**: 0.82 s → 0.11 s per view. PSNR goes *up* (1 photo 13.0 → 14.2 dB, 3 photos 14.3 → 16.1 dB), but
+the student's images are flatter and greyer (saturation 0.34–0.36). PSNR rewards that averaged look, so this is not
+better image quality.
+
+<p align="center"><img src="assets/v5_training.png" width="900"><br>
+<sub>Training loss through the four phases and preview PSNR on fixed held-out sequences; 8.6 h in total.</sub></p>
+
+All numbers: `outputs/v5_data/summary.json`, `outputs/evals/*/psnr.json`, `outputs/evals/timing.json`.
+With one photo most of the room is unseen, and PSNR also counts plausible inventions as errors.
 
 ## Train from scratch
 
-All times are on an RTX 4060 Laptop (8 GB).
+All times on an RTX 4060 Laptop (8 GB).
 
 ```bash
-# 1. autoencoder: 128×128 RGB-D -> 32×32×8 latents (~30 min)
+bash run_v5_phases.sh    # four phases -> runs/v5_p0, v5_p1, v5_p2, v5 (~9 h); resumable
+bash run_v5_post.sh      # evaluations, Atlas-3D (~1 h), distillation (~2.5 h), their evaluations
+```
+
+8 GB is tight. The scripts cap the allocator at 87% of VRAM (`MWM_MEM_FRAC`): past physical memory, Windows silently
+spills into shared memory and steps get ~10× slower. Phase 2 uses gradient accumulation (`MWM_ACCUM=2`), phase 3 and
+the post-training use activation checkpointing (`MWM_CKPT=1`), and rollouts denoise at most 4 segments at once
+(`MWM_PAR`).
+
+## Differences from Atlas
+
+| | mini-world-model v5 | Atlas |
+|---|---|---|
+| Data | procedural rooms, exact depth and poses | large-scale real video, scans, poses |
+| Scale | 39.4M params, 256×256, ~9 GPU-hours | billions of params, up to 1440p |
+| Autoencoder | FLUX.2 (frozen) | FLUX.2 |
+| Architecture, RoPE + RICE, teacher forcing, phases | as in the report, smaller | — |
+| Gaussian renderer | own minimal splatting code | — |
+| Losses | flow loss only; no perceptual loss | — |
+| Distillation | DMD without the adversarial head | DMD + adversarial |
+
+## Limitations
+
+- Synthetic rooms only; real photos don't work.
+- Unseen areas are invented, often wrongly, and errors propagate through the sequence; 1-photo PSNR is ~13 dB.
+- Depth and Gaussians inherit the generator's mistakes (see the Atlas-3D numbers).
+- The distilled student is fast but visibly flatter.
+- 6 evaluation rooms: read the plots as trends.
+
+## Earlier versions (v2–v4)
+
+v2–v4 are a different design I made before the Atlas report was public: 128×128 RGB-D latents from a small
+autoencoder, Plücker ray maps as input channels, a multi-view DiT with up to 4 retrieved context views, and (v4) an
+explicit point-cloud 3D cache splatted into the target view. Their code (`miniatlas/model.py`, `world.py`, `cache.py`,
+`train.py`) and the v4 demo remain in the repo.
+
+![v4 demo](assets/demo_en.gif)
+
+<p align="center"><img src="assets/rollout_psnr.png" width="900"></p>
+
+```bash
 .venv/Scripts/python train_ae.py --out runs/ae128 --res 128 --steps 8000
-
-# 2. latent world model (~2.3 h)
 .venv/Scripts/python train.py --out runs/latent128 --ae runs/ae128/ae.pt --steps 30000
-
-# 3. fine-tune with the 3D cache (~1 h)
 .venv/Scripts/python train.py --out runs/latent128_cache --ae runs/ae128/ae.pt \
     --init runs/latent128/latest.pt --cache_extra 4 --bs 16 --steps 15000 --lr 1e-4 --warmup 200
 ```
 
-A preview image is written to `runs/<name>/preview_XXXXXX.png` every 1000 steps, and rerunning the same command
-resumes from `latest.pt`. The 64 px pixel-space model is `train.py --out runs/main --steps 30000`; the self-forcing
-command is at the top of `train.py`. To re-record the demo: `python make_demo.py --lang en`.
-
-## Differences from the real Atlas
-
-| | mini-world-model | Atlas |
-|---|---|---|
-| Scale | 128×128, 33M params, ~5 GPU-hours | up to 1440p, size not public |
-| Data | procedural rooms | real images, video, poses, depth |
-| Latent space | small autoencoder trained on the synthetic rooms | latent diffusion, details not public |
-| Camera encoding | Plücker rays (my assumption) | not public |
-| Memory | 4 retrieved views + a point-cloud 3D cache | spatial context, details not public |
-| Inference | full sequence recomputed every step | KV cache and other LLM serving tricks |
-
-## Limitations
-
-- Only trained on synthetic rooms; real photos don't work. Going there would need posed real video (RealEstate10K,
-  DL3DV), a much better VAE, and one or two orders of magnitude more compute.
-- The 3D cache keeps things consistent, not pretty: if an unseen area comes out as a blob the first time, it stays a
-  blob. Object edges are soft.
-- 128×128 and ~0.35 s per step is far from smooth real-time. Consistency distillation down to ~4 sampling steps
-  would be the next thing I'd try.
-- The cache is plain point splatting; 3D Gaussians would give cleaner reprojection and better 3D export.
-- Evaluation uses only 6 rooms and the numbers are noisy; read the plots as trends.
-
 ## References
 
-- World Labs, [*Atlas*](https://www.worldlabs.ai/blog/atlas) (2026) — the inspiration (this is not an official implementation)
-- Peebles & Xie, *Scalable Diffusion Models with Transformers (DiT)* — [arXiv:2212.09748](https://arxiv.org/abs/2212.09748)
-- Liu et al., *Flow Straight and Fast: Rectified Flow* — [arXiv:2209.03003](https://arxiv.org/abs/2209.03003)
-- Esser et al., *Scaling Rectified Flow Transformers for High-Resolution Image Synthesis (SD3)* — [arXiv:2403.03206](https://arxiv.org/abs/2403.03206)
-- Gao et al., *CAT3D: Create Anything in 3D with Multi-View Diffusion Models* — [arXiv:2405.10314](https://arxiv.org/abs/2405.10314)
-- Ren et al., *GEN3C: 3D-Informed World-Consistent Video Generation with Precise Camera Control* — [arXiv:2503.03751](https://arxiv.org/abs/2503.03751)
-- Chen et al., *Diffusion Forcing: Next-token Prediction Meets Full-Sequence Diffusion* — [arXiv:2407.01392](https://arxiv.org/abs/2407.01392)
-- Alonso et al., *Diffusion for World Modeling: Visual Details Matter in Atari (DIAMOND)* — [arXiv:2405.12399](https://arxiv.org/abs/2405.12399)
-- Bruce et al., *Genie: Generative Interactive Environments* — [arXiv:2402.15391](https://arxiv.org/abs/2402.15391)
-- Valevski et al., *Diffusion Models Are Real-Time Game Engines (GameNGen)* — [arXiv:2408.14837](https://arxiv.org/abs/2408.14837)
+- World Labs, *Atlas* technical report — [arXiv:2612.12474](https://arxiv.org/abs/2612.12474) (this is not an official implementation)
+- Black Forest Labs, *FLUX.2* — [autoencoder weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B)
+- Peebles & Xie, *DiT* — [arXiv:2212.09748](https://arxiv.org/abs/2212.09748)
+- Liu et al., *Rectified Flow* — [arXiv:2209.03003](https://arxiv.org/abs/2209.03003)
+- Esser et al., *SD3* — [arXiv:2403.03206](https://arxiv.org/abs/2403.03206)
+- Kerbl et al., *3D Gaussian Splatting* — [arXiv:2308.04079](https://arxiv.org/abs/2308.04079)
+- Yin et al., *DMD* — [arXiv:2311.18828](https://arxiv.org/abs/2311.18828); *DMD2* — [arXiv:2405.14867](https://arxiv.org/abs/2405.14867)
+- Chen et al., *Diffusion Forcing* — [arXiv:2407.01392](https://arxiv.org/abs/2407.01392)
+- Ren et al., *GEN3C* — [arXiv:2503.03751](https://arxiv.org/abs/2503.03751) (the v4 3D cache)
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The FLUX.2 autoencoder weights are Apache-2.0 and are not redistributed here.

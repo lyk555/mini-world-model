@@ -2,26 +2,22 @@
 
 [English](README.md) | **中文**
 
-一个我从零搭起来、在笔记本上训练的小型空间世界模型，用来弄清楚 World Labs [Atlas](https://www.worldlabs.ai/blog/atlas)
-这类模型是怎么工作的。
+一个我从零搭起来、在笔记本上训练的小型空间世界模型，用来弄清楚 World Labs Atlas 这类模型是怎么工作的。
+**v5** 照着公开的 [Atlas 技术报告](https://arxiv.org/abs/2612.12474) 从头重做：除了数据集，其余都按报告来。
 
-**带位姿的 RGB-D 视图 → Plücker 相机射线 → 多视角 Transformer → 潜空间 rectified flow →
-自回归生成新视角 → 空间记忆 + 3D 缓存 → 融合点云**
+**带位姿的视角排成一条长 token 序列 → 一个 Transformer（全局层 + 局部层，RoPE + RICE）→ FLUX.2 潜空间、x 预测 flow →
+从 KV 缓存分层生成 → 尺度锚点 → Atlas-3D 深度与三维高斯 → 8 步蒸馏**
 
-给它一张从没见过的房间照片，然后用 WASD 走动：每走一步，它生成新视角的画面和深度，写回记忆，探索过的房间慢慢变成一个 3D 点云。
+给它一张从没见过的房间照片，它沿着相机路线一帧帧画出新视角；画完的每一帧，都成为后面视角的上下文。
 
-![demo](assets/demo.gif)
-
-完整演示视频（68 秒，3 个场景）：[assets/demo.mp4](assets/demo.mp4)。每一帧左边大图是生成的画面，右边依次是真实画面
-（模型看不到）、3D 缓存（模型对这个视角已经知道的内容）、生成的深度，以及融合点的俯视地图。
+![v5 rollout](assets/v5_rollout.gif)
 
 > [!NOTE]
-> 这是我用来梳理思路、研究架构的个人项目，与 World Labs 无关。Atlas 没有公开论文和代码，这里的设计是按领域里常见的
-> 做法推测的，不代表 Atlas 的真实实现。
+> 这是我用来研究架构的个人项目，与 World Labs 无关。v5 是按我对 Atlas 报告的理解实现的，数据和规模是我自己的。
 >
-> 全部工作都在一台笔记本上完成（RTX 4060，8GB 显存）：数据是程序生成的简单房间，训练总共约 5 个 GPU 小时。
-> 在这个规模下效果很有限——分辨率 128×128，没见过的地方经常糊成色块，物体会变形，真实照片处理不了。
-> 效果这块我没法保证，做这个是想把关键设计自己从头实现一遍，并测出每个设计到底起了多大作用。
+> 全部在一台笔记本上完成（RTX 4060，8GB 显存）：程序生成的房间，3940 万参数，四个训练阶段约 9 个 GPU 小时。
+> 在这个规模下效果很有限——没见过的地方靠编，经常编错，纹理会漂，真实照片处理不了。
+> **v5 更接近 Atlas，但在这个算力下分数比 v4 低**（见"结果"）。做这个是想把每个设计亲手实现一遍，再测出它到底起了多大作用。
 
 ## 快速开始
 
@@ -33,136 +29,154 @@ python -m venv .venv
 .venv/Scripts/python -m pip install -r requirements.txt
 ```
 
-（Linux / macOS 用 `.venv/bin/python`。）需要 NVIDIA 显卡。
+（Linux / macOS 用 `.venv/bin/python`。）需要 8GB 显存的 NVIDIA 显卡。
 
-从 [Releases](https://github.com/lyk555/mini-world-model/releases) 下载 `mini-world-model-128-cache.pt`（约 70 MB，
-包含世界模型和自编码器），放到 `runs/latent128_cache/ema.pt`，然后：
-
-```bash
-.venv/Scripts/python explore.py              # 从一张照片出发，探索没见过的房间
-.venv/Scripts/python explore.py --imagine    # 不给照片，让模型凭空想象一个房间
-```
-
-按键：**W/S** 或 **↑/↓** 前后走 · **A/D** 或 **←/→** 转 15° · **Q/E** 平移 · **R/F** 抬头/低头 ·
-**G** 显示/隐藏真实画面 · **N** 换房间 · **P** 保存点云 `.ply` · **Esc** 退出
-
-在我的笔记本上每步约 0.35 秒。可以先原地转一圈，再走开，最后走回来，看房间是不是还是原来的样子。
-（按键没反应的话，先点一下窗口；中文输入法下可以切英文或者用方向键。）
+v5 用冻结的 FLUX.2 自编码器：从 [black-forest-labs/FLUX.2-klein-4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B)
+（Apache-2.0）的 `vae` 文件夹下载 `config.json` 和 `diffusion_pytorch_model.safetensors`，放到 `runs/flux2_vae/`。
+再从 [Releases](https://github.com/lyk555/mini-world-model/releases) 下载 v5 权重：`v5-3d.pt` → `runs/v5_3d/ema.pt`
+（世界模型 + Atlas-3D 头），可选 `v5-distill.pt` → `runs/v5_distill/ema.pt`（8 步学生模型）。
 
 ```bash
-.venv/Scripts/python rollout.py --seed 7 --inputs 3   # 离线跑一条轨迹并和真值对比，输出 GIF、.ply 和 PSNR
+.venv/Scripts/python rollout.py --ckpt runs/v5_3d/ema.pt --seed 7 --inputs 1   # 103 帧滚动生成，和真实画面对比
+.venv/Scripts/python explore.py --ckpt runs/v5_3d/ema.pt                       # 用 WASD 走动
+.venv/Scripts/python explore.py --ckpt runs/v5_distill/ema.pt                  # 更快（8 步），画面更平，没有深度
 ```
 
-用浏览器打开 [`viewer.html`](viewer.html)，把两个 `.ply` 拖进去，可以并排对比生成的 3D 世界和真实的。
+`rollout.py` 会输出 GIF（真实 | 生成）和每帧 PSNR；用 Atlas-3D 权重时还会输出深度图和三维高斯（`gaussians.npz`）。
+`explore.py` 按键：**W/S** 前后 · **A/D** 转向 · **Q/E** 平移 · **R/F** 抬头低头 · **G** 真实画面 · **N** 换房间 ·
+**P** 保存 `.ply` · **Esc** 退出。交互时一次只生成一个视角：`v5_3d` 每步约 2.5 秒（含给地图用的深度），蒸馏版约 0.3 秒，
+但它没有深度头（地图就没有意义了）。
 
-## 原理
+v4（128 像素 + 3D 缓存）照样能用：`explore.py --ckpt runs/latent128_cache/ema.pt`，见[早期版本](#早期版本v2v4)。
 
-<p align="center"><img src="assets/pipeline.svg" width="900" alt="方法流程图"></p>
+## v5 怎么工作
 
-**1. 数据：GPU 上渲染的随机房间**（`miniatlas/scene.py`）。每个样本是一个随机大小的房间，墙和地板有条纹、棋盘格、
-挂画、地毯，里面有 2~8 个方块和球体，点光源带阴影。全部在 PyTorch 里做解析光线求交，所以 RGB、深度和相机位姿都是精确的。
-加上 `torch.compile` 后，128×128 每秒能渲染约 2000 张，比训练消耗得还快，所以每个 batch 都是全新的世界，模型没法死记。
-有精确的真值，每一处改动的效果也都能量化。
+**数据**（`miniatlas/scene.py`、`miniatlas/data5.py`）——唯一没照搬 Atlas 的部分。随机房间在 GPU 上光线投射渲染，
+RGB、深度、位姿都是精确的。相机在每个房间里走 96 帧；训练序列按 Atlas 的方法挑：用深度重投影算帧间共视度，
+只在 0 < 共视度 ≤ 0.5 的帧之间连边，再在图上随机深度优先游走。
 
-**2. 潜空间**（`miniatlas/autoencoder.py`）。一个小的卷积自编码器把每张 128×128 的 RGB-D 压成 32×32×8 的潜变量
-（重建 PSNR 约 34 dB）。扩散在潜空间里做，128px 模型的 token 数因此和我最早的 64px 像素空间模型一样。
+**潜空间**（`miniatlas/vae5.py`）。冻结的 FLUX.2 自编码器把 256×256 的图压成 16×16×128（先降 8 倍，再把 2×2 块折进通道，
+用 VAE 自带的 batch-norm 统计量归一化）。一个潜像素就是一个 token，一个视角 256 个 token。
 
-**3. 相机是几何输入，不是文字**（`miniatlas/camera.py`）。每个像素的 Plücker 射线 `(d, o × d)` 作为 6 个额外通道。
-所有射线都表达在目标相机下方的重力对齐坐标系里（原点在它正下方的地面，z 指向它的朝向，y 朝上）：
-和站在哪、朝哪个方向无关，但保留了高度和俯仰。
+**一条序列、一个 Transformer**（`miniatlas/model5.py`）。单流 DiT，注意力和 MLP 并行，adaLN 调制，GQA、QK 归一化、零初始化；
+12 层、宽 512。全局层看整条序列，局部层只看本视角，两种交替；只有全局层需要 KV 缓存。
 
-**4. 多视角扩散 Transformer**（`miniatlas/model.py`、`miniatlas/flow.py`）。带噪声的目标视图和最多 4 张上下文视图放进
-同一个序列做全注意力。没有帧序号嵌入，上下文是一个无序集合，唯一的位置信息就是射线，这就是这里说的"空间上下文"。
-目标视图用细 patch（256 个 token），上下文用粗 patch（每张 64 个）。adaLN-Zero、QK-norm、rectified flow、
-20 步 Euler 采样、CFG 1.5。训练时给上下文加随机噪声并告诉模型加了多少，让它不要盲目相信自己生成的、有点偏差的帧。
+**相机写进注意力**（`model5.py`）。每个 128 维的头分成 28/40/40 维给 RoPE（帧、行、列），再加 20 维 RICE：
+查询和键都变到各自像素光线的局部坐标系里，注意力只取决于相机之间的相对位姿。整个场景一起平移旋转，
+输出变化 1.1e-6（相对误差，fp32；`outputs/v5_data/checks.py`）。10% 的时间用空相机 S = diag(1,1,1,−1) 代替位姿，
+采样时就能做相机引导（2.5）。
 
-**5. 空间记忆**（`miniatlas/world.py`）。每张观察到的或生成的视图都连同位姿存起来。选上下文时，把每帧的深度反投影成
-3D 点、投到新相机里，挑覆盖最好的 4 帧。上下文按"在哪"选，而不是按"什么时候"。
+**训练**（`train5.py`、`miniatlas/flow5.py`）。教师强制：同一段序列放两遍，先干净后加噪；第 k 个加噪视角只看它前面
+k−1 个干净视角和它自己，一次前向就练到所有上下文长度。x 预测、1/t² 加权、偏移 logit-normal 噪声水平，10% 取 t = 1。
+四个阶段同报告：单图（3k 步）→ 16 视角（20k）→ 加尺度锚点（8k）→ 32 视角并线性降学习率（5k）。
 
-**6. 显式 3D 缓存**（`miniatlas/cache.py`）。这是作用最大的一步。把所有真实照片和最相关的 12 帧生成帧按深度反投影，
-再用 z-buffer 溅射到新相机里，得到一张"已知部分"的图（RGB + 深度 + 覆盖掩码，没见过的地方是空洞），通过一个零初始化的
-层输入给目标 token。看过的东西按几何直接搬过来，模型只需要补洞。思路和 GEN3C 的 3D cache 一样。
+**推理**（`miniatlas/world5.py`）。画完的视角只写进 KV 缓存一次，新视角直接读，过去的视角永不重算。缓存推理和训练时的
+预测相差 7.1e-7。默认按分层顺序：大约每 8 帧一个关键帧，按二进制位反转顺序先画；然后关键帧之间的各段并行补全，
+每段看所有关键帧和本段已画好的视角。
 
-<p align="center"><img src="assets/training_preview.png" width="760"><br>
-<sub>训练预览。每行：4 个上下文视图（灰 = 无）| 3D 缓存 | 真实目标 | 生成结果 | 真实深度 | 生成深度。
-第一行没有任何上下文，完全是想象。</sub></p>
+**尺度锚点**（`data5.py`、`model5.py`）。一张照片分不清是近处的小房间还是远处的大房间。输入照片里最多 16 个像素变成额外的
+token，带着光线和深度的对数；训练时场景随机缩放 2^U(−3,3)，模型只能从锚点读出尺度。
+
+**Atlas-3D**（`miniatlas/atlas3d.py`、`train3d.py`）。后训练在画面 token 后面加深度 token；几个头读出对数深度、置信度和每像素的
+高斯参数，再用一个很小的可微高斯渲染器（`miniatlas/splat.py`，自己写的，不是 gsplat）渲染成图。训练时对自己的深度做计划采样，
+并在留出视角上加渲染损失。
+
+**蒸馏**（`distill5.py`）。DMD + 学生自己的滚动生成：学生用 8 步采样器、基于自己画过的历史生成整段序列；冻结的老师（带引导）
+和一个评论家告诉它哪里不像。没有对抗头。
 
 ## 结果
 
-测试方式：给模型 1 或 3 张没见过的房间照片，让它沿固定路线自己生成 103 帧——原地转一圈、往前走 40 步、原路走回来——
-每一帧都和真实渲染对比。走回来的时候，记忆里已经有几十帧是模型自己生成的，漂移主要体现在这一段。
+测试和以前一样：给 1 或 3 张没见过的房间照片，沿固定路线生成 103 帧——原地转一圈、往前走 40 步、原路走回来——每帧和真实渲染对比。
+6 个房间；所有版本都在 128×128 下算 PSNR。
 
-<p align="center"><img src="assets/cache_comparison.png" width="900"><br>
-<sub>同样的房间、同样的路线。奇数行：v2（只有空间记忆）；偶数行：v4（加了 3D 缓存）。
-每对图：真实 | 生成，取第 30 / 50 / 70 / 90 / 102 帧。</sub></p>
+<p align="center"><img src="assets/phase_psnr_zh.png" width="900"></p>
+
+v5 比 v4 低 2–4 dB。我的理解是：v4 有一个显式的 3D 缓存，把见过的东西直接投影过去，是很强的几何捷径；v5 和 Atlas 一样，
+只靠注意力记忆，在 3900 万参数和合成数据下还记不准。v5 的颜色也偏艳（平均饱和度 0.45–0.52，真实为 0.40），
+可能是相机引导 2.5 太强。
+
+<p align="center"><img src="assets/v5_ablation_zh.png" width="900"><br>
+<sub>左：Atlas 的设计确实有用。分层顺序生成比滑动窗口（24 个视角、按顺序）在走回来阶段高 2.5 dB；尺度锚点主要帮"往前走"。
+右：每个训练阶段结束时的 v5。</sub></p>
+
+<p align="center"><img src="assets/v5_context_zh.png" width="900"><br>
+<sub>上下文越多画得越准：已知前面真实视角时，第 k 个视角的 PSNR（训练末期预览）。</sub></p>
+
+<p align="center"><img src="assets/v5_latency_zh.png" width="900"><br>
+<sub>每个视角的生成时间（50 步 × 2 次引导）。用 KV 缓存一直是 2.3 秒左右；每次重算 31 个上下文视角要 70 秒（29.9 倍）。</sub></p>
+
+**Atlas-3D**（6 个房间，1 张照片）：从生成画面估出的深度，和真实房间比 AbsRel 为 0.39（δ<1.25 占 45%）；每 4 帧取一帧建高斯，在留出的视角上是 12.2 dB（和生成画面本身比是 14.4 dB）。其中很大一部分是生成画面本身的错：同一个头换成真实画面，AbsRel 为 0.29（δ<1.25 占 53%），高斯 17.5 dB——这个 3D 头还很粗糙。（3D 后训练的预览 AbsRel 约 0.05，是把真实深度当上下文测的，偏乐观。）
+
+**蒸馏**：每个视角 0.82 秒 → 0.11 秒。PSNR 反而*上升*（1 张照片 13.0 → 14.2 dB，3 张 14.3 → 16.1 dB），但学生的画面
+更平、更灰（饱和度 0.34–0.36）。PSNR 偏爱这种平均出来的颜色，所以这不代表画质更好。
+
+<p align="center"><img src="assets/v5_training_zh.png" width="900"><br>
+<sub>四个阶段的训练损失，以及固定验证序列上的预览 PSNR；共 8.6 小时。</sub></p>
+
+全部数字：`outputs/v5_data/summary.json`、`outputs/evals/*/psnr.json`、`outputs/evals/timing.json`。
+只给一张照片时房间大部分没见过，PSNR 也会把合理的想象算成错误。
+
+## 从头训练
+
+时间都是在 RTX 4060 笔记本（8GB）上。
+
+```bash
+bash run_v5_phases.sh    # 四个阶段 -> runs/v5_p0、v5_p1、v5_p2、v5（约 9 小时），可断点续跑
+bash run_v5_post.sh      # 评测、Atlas-3D（约 1 小时）、蒸馏（约 2.5 小时）以及它们的评测
+```
+
+8GB 很紧。脚本把显存分配上限设在 87%（`MWM_MEM_FRAC`）：超过物理显存后，Windows 会悄悄借用共享内存，训练慢 10 倍左右。
+第二阶段用梯度累积（`MWM_ACCUM=2`），第三阶段和后训练用激活检查点（`MWM_CKPT=1`），滚动生成时一次最多并行 4 段（`MWM_PAR`）。
+
+## 和 Atlas 的差别
+
+| | mini-world-model v5 | Atlas |
+|---|---|---|
+| 数据 | 程序生成的房间，深度和位姿精确 | 海量真实视频、扫描、位姿 |
+| 规模 | 3940 万参数，256×256，约 9 GPU 小时 | 数十亿参数，最高 1440p |
+| 自编码器 | FLUX.2（冻结） | FLUX.2 |
+| 架构、RoPE + RICE、教师强制、分阶段训练 | 照报告实现，缩小尺寸 | — |
+| 高斯渲染器 | 自己写的最小实现 | — |
+| 损失 | 只有 flow 损失，没有感知损失 | — |
+| 蒸馏 | DMD，没有对抗头 | DMD + 对抗 |
+
+## 局限
+
+- 只在合成房间上训练，真实照片不行。
+- 没见过的地方靠编，经常编错，错误会沿着序列传下去；1 张照片的 PSNR 约 13 dB。
+- 深度和高斯继承了生成画面的错误（见 Atlas-3D 的数字）。
+- 蒸馏后的学生很快，但画面明显更平。
+- 只有 6 个评测房间，图表只看趋势。
+
+## 早期版本（v2–v4）
+
+v2–v4 是 Atlas 报告公开之前我自己的设计：小自编码器得到 128×128 的 RGB-D 潜变量，Plücker 射线图作为输入通道，
+最多 4 个检索出来的上下文视角的多视角 DiT，以及（v4）把点云 3D 缓存投影到目标视角。代码（`miniatlas/model.py`、`world.py`、
+`cache.py`、`train.py`）和 v4 的演示都还在仓库里。
+
+![v4 demo](assets/demo.gif)
 
 <p align="center"><img src="assets/rollout_psnr_zh.png" width="900"></p>
 
-<p align="center"><img src="assets/phase_psnr_zh.png" width="900"><br>
-<sub>v2：128px 潜空间模型 + 空间记忆。v3：在 v2 基础上用自己生成的帧微调（self-forcing）。
-v4：在 v2 基础上加 3D 缓存微调。self-forcing 没有起作用；3D 缓存的收益主要在"原路返回"这段，
-也就是回到自己生成过的地方时。</sub></p>
-
-只给 1 张照片时，房间大部分地方都没见过，模型会想象出合理但不一样的东西（比如把方块想成一幅画），PSNR 会把这算成错误，
-所以 1 张照片的数字偏低。
-
-<p align="center"><img src="assets/training_curves_zh.png" width="900"><br>
-<sub>左：自编码器 8000 步后重建 PSNR 约 34 dB。右：世界模型的训练损失；两个微调都从第 30000 步的 v2 权重开始
-（它们的损失不能直接比较——v3 的上下文更难，v4 多了一路输入）。</sub></p>
-
-## 从零训练
-
-时间都是在 RTX 4060 Laptop (8GB) 上测的。
-
 ```bash
-# 1. 自编码器：128×128 RGB-D -> 32×32×8 潜变量（约 30 分钟）
 .venv/Scripts/python train_ae.py --out runs/ae128 --res 128 --steps 8000
-
-# 2. 潜空间世界模型（约 2.3 小时）
 .venv/Scripts/python train.py --out runs/latent128 --ae runs/ae128/ae.pt --steps 30000
-
-# 3. 加 3D 缓存微调（约 1 小时）
 .venv/Scripts/python train.py --out runs/latent128_cache --ae runs/ae128/ae.pt \
     --init runs/latent128/latest.pt --cache_extra 4 --bs 16 --steps 15000 --lr 1e-4 --warmup 200
 ```
 
-每 1000 步会在 `runs/<名字>/preview_XXXXXX.png` 存一张预览图，中断后重新运行同一条命令会从 `latest.pt` 续训。
-64px 像素空间版本是 `train.py --out runs/main --steps 30000`，self-forcing 的命令在 `train.py` 开头。
-重新录演示视频：`python make_demo.py --lang zh`。
-
-## 和真实 Atlas 的差别
-
-| | mini-world-model | Atlas |
-|---|---|---|
-| 规模 | 128×128，3300 万参数，约 5 GPU 小时 | 最高 1440p，参数量未公开 |
-| 数据 | 程序生成的房间 | 真实的图像、视频、位姿、深度 |
-| 潜空间 | 在合成房间上训练的小自编码器 | latent diffusion，细节未公开 |
-| 位姿编码 | Plücker 射线（我的推测） | 未公开 |
-| 记忆 | 检索 4 张视图 + 点云 3D 缓存 | 空间上下文，细节未公开 |
-| 推理 | 每步重算整条序列 | KV cache 等 LLM 推理技术 |
-
-## 局限
-
-- 只在合成房间上训练过，处理不了真实照片。要往真实场景走，得有带位姿的真实视频（RealEstate10K、DL3DV）、
-  好得多的 VAE，以及多一两个数量级的算力。
-- 3D 缓存保证一致，不保证好看：没见过的区域如果第一次就生成成了色块，之后会一直是色块。物体边缘也偏软。
-- 128×128、每步约 0.35 秒，离流畅的实时还远。一致性蒸馏把采样压到 4 步左右是我接下来最想试的。
-- 缓存现在是直接点溅射，换成 3D 高斯会干净不少，导出的 3D 也会更好。
-- 评测只跑了 6 个房间，数字波动不小，曲线看个趋势就好。
-
 ## 参考
 
-- World Labs, [*Atlas*](https://www.worldlabs.ai/blog/atlas)（2026）——灵感来源（本项目不是官方实现）
-- Peebles & Xie, *Scalable Diffusion Models with Transformers (DiT)* — [arXiv:2212.09748](https://arxiv.org/abs/2212.09748)
-- Liu et al., *Flow Straight and Fast: Rectified Flow* — [arXiv:2209.03003](https://arxiv.org/abs/2209.03003)
-- Esser et al., *Scaling Rectified Flow Transformers for High-Resolution Image Synthesis (SD3)* — [arXiv:2403.03206](https://arxiv.org/abs/2403.03206)
-- Gao et al., *CAT3D: Create Anything in 3D with Multi-View Diffusion Models* — [arXiv:2405.10314](https://arxiv.org/abs/2405.10314)
-- Ren et al., *GEN3C: 3D-Informed World-Consistent Video Generation with Precise Camera Control* — [arXiv:2503.03751](https://arxiv.org/abs/2503.03751)
-- Chen et al., *Diffusion Forcing: Next-token Prediction Meets Full-Sequence Diffusion* — [arXiv:2407.01392](https://arxiv.org/abs/2407.01392)
-- Alonso et al., *Diffusion for World Modeling: Visual Details Matter in Atari (DIAMOND)* — [arXiv:2405.12399](https://arxiv.org/abs/2405.12399)
-- Bruce et al., *Genie: Generative Interactive Environments* — [arXiv:2402.15391](https://arxiv.org/abs/2402.15391)
-- Valevski et al., *Diffusion Models Are Real-Time Game Engines (GameNGen)* — [arXiv:2408.14837](https://arxiv.org/abs/2408.14837)
+- World Labs，*Atlas* 技术报告 —— [arXiv:2612.12474](https://arxiv.org/abs/2612.12474)（本项目不是官方实现）
+- Black Forest Labs，*FLUX.2* —— [自编码器权重](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B)
+- Peebles & Xie，*DiT* —— [arXiv:2212.09748](https://arxiv.org/abs/2212.09748)
+- Liu et al.，*Rectified Flow* —— [arXiv:2209.03003](https://arxiv.org/abs/2209.03003)
+- Esser et al.，*SD3* —— [arXiv:2403.03206](https://arxiv.org/abs/2403.03206)
+- Kerbl et al.，*3D Gaussian Splatting* —— [arXiv:2308.04079](https://arxiv.org/abs/2308.04079)
+- Yin et al.，*DMD* —— [arXiv:2311.18828](https://arxiv.org/abs/2311.18828)；*DMD2* —— [arXiv:2405.14867](https://arxiv.org/abs/2405.14867)
+- Chen et al.，*Diffusion Forcing* —— [arXiv:2407.01392](https://arxiv.org/abs/2407.01392)
+- Ren et al.，*GEN3C* —— [arXiv:2503.03751](https://arxiv.org/abs/2503.03751)（v4 的 3D 缓存）
 
-## License
+## 许可
 
-[MIT](LICENSE)
+[MIT](LICENSE)。FLUX.2 自编码器权重为 Apache-2.0，本仓库不重新分发。

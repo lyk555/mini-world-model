@@ -25,12 +25,12 @@ W, H, TOP = 768, 384, 40
 BIG, SMALL = 384, 192
 
 TEXT = {
-    "zh": dict(gt="真实画面（模型看不到）", no_gt="想象模式：没有真实房间", cache="3D 缓存：已知内容",
+    "zh": dict(gt="真实画面（模型看不到）", no_gt="想象模式：没有真实房间", cache="3D 缓存：已知内容", kv="KV 缓存：这一帧参考的视图",
                depth="生成的深度", gen="生成画面", start="起点", start_imagine="从零想象",
                spin="D  原地环顾一圈", walk="W  向前走", blocked="A  遇到障碍，左转", right="D  右转",
                turn_back="D  转身", walk_back="W  原路走回起点", spin_again="D  回到起点再环顾：检验一致性",
                done="完成", title_photo="场景 {k} · 一张照片 → 探索陌生房间", title_imagine="场景 {k} · 不给照片，凭空想象"),
-    "en": dict(gt="ground truth (not seen)", no_gt="imagine mode: no room", cache="3D cache: what is known",
+    "en": dict(gt="ground truth (not seen)", no_gt="imagine mode: no room", cache="3D cache: what is known", kv="KV cache: views attended to",
                depth="generated depth", gen="generated view", start="start", start_imagine="imagining from nothing",
                spin="D  look around", walk="W  walk forward", blocked="A  blocked, turn left", right="D  turn right",
                turn_back="D  turn back", walk_back="W  walk back to the start", spin_again="D  back at start: same room?",
@@ -44,11 +44,29 @@ def surf(x, size):
     return explore.to_surface(x, size)
 
 
+def side_panel(app, c2w):
+    """What the model knows before generating the view at c2w: the reprojected 3D cache if
+    the model uses one. Returns None for models without it (see `context_panel`)."""
+    if not hasattr(app.model, "embed_cache"):
+        return None
+    return surf(memory_cache(app.model, app.mem, c2w)[0, :3], SMALL)
+
+
+def context_panel(app):
+    """v5 without a 3D cache: the views the last frame attended to in the KV cache."""
+    s = pygame.Surface((SMALL, SMALL))
+    s.fill((40, 40, 46))
+    n = 4
+    for k, i in enumerate(app.ctx_idx[:n * n]):
+        s.blit(surf(app.mem.x[i][:3], SMALL // n), ((k % n) * (SMALL // n), (k // n) * (SMALL // n)))
+    return s
+
+
 class Recorder:
     def __init__(self, app, fonts):
         self.app, self.fonts, self.frames = app, fonts, []
 
-    def frame(self, title, action, cache=None, hold=2):
+    def frame(self, title, action, cache=None, hold=2, start=False):
         app = self.app
         s = pygame.Surface((W, H + TOP))
         s.fill((18, 18, 22))
@@ -60,7 +78,7 @@ class Recorder:
         s.blit(surf(app.cur[:3], BIG), (0, TOP))
         gt = None if app.args.imagine else surf(app.gt[:3], SMALL)
         panels = [((BIG, TOP), gt, T["gt"], T["no_gt"]),
-                  ((BIG, TOP + SMALL), None if cache is None else surf(cache[0, :3], SMALL), T["cache"], ""),
+                  ((BIG, TOP + SMALL), cache, T["cache" if hasattr(app.model, "embed_cache") else "kv"], ""),
                   ((BIG + SMALL, TOP + SMALL), surf(app.cur[3:], SMALL), T["depth"], "")]
         for (x, y), img, label, empty in panels:
             if img is None:
@@ -71,6 +89,9 @@ class Recorder:
             s.blit(small.render(label, True, (255, 255, 255), (0, 0, 0)), (x + 4, y + SMALL - 20))
         m = pygame.Surface((explore.SIDE, explore.SIDE))
         app.draw_map(m, 0, 0)
+        if cache is None and not start and not hasattr(app.model, "embed_cache"):
+            s.blit(context_panel(app), (BIG, TOP + SMALL))
+            s.blit(small.render(T["kv"], True, (255, 255, 255), (0, 0, 0)), (BIG + 4, TOP + 2 * SMALL - 20))
         s.blit(pygame.transform.smoothscale(m, (SMALL, SMALL)), (BIG + SMALL, TOP))
         s.blit(small.render(T["gen"], True, (255, 255, 255), (0, 0, 0)), (6, TOP + 6))
         a = pygame.surfarray.array3d(s).transpose(1, 0, 2)
@@ -96,12 +117,12 @@ def run_session(rec, title):
         if fwd and not app.try_move(fwd, 0):
             return False
         app.yaw -= math.radians(15) * turn
-        cache = memory_cache(app.model, app.mem, app.c2w())
+        cache = side_panel(app, app.c2w())
         app.step()
         rec.frame(title, label, cache)
         return True
 
-    rec.frame(title, T["start"] if not app.args.imagine else T["start_imagine"], None, hold=6)
+    rec.frame(title, T["start"] if not app.args.imagine else T["start_imagine"], None, hold=6, start=True)
     for _ in range(24):
         act(turn=1, label=T["spin"])
     path = [(app.pos.clone(), app.yaw)]
@@ -119,12 +140,12 @@ def run_session(rec, title):
         act(turn=1, label=T["turn_back"])
     for p, y in reversed(path[:-1]):          # retrace the path back to the start
         app.pos, app.yaw = p.clone(), y + math.pi
-        cache = memory_cache(app.model, app.mem, app.c2w())
+        cache = side_panel(app, app.c2w())
         app.step()
         rec.frame(title, T["walk_back"], cache)
     for _ in range(24):
         act(turn=1, label=T["spin_again"])
-    rec.frame(title, T["done"], None, hold=10)
+    rec.frame(title, T["done"], side_panel(app, app.c2w()), hold=10)
 
 
 def main():

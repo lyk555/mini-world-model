@@ -23,9 +23,25 @@ def load_model(path, device="cuda"):
     """Load a world model. Latent-space checkpoints carry their autoencoder; the returned
     model has `.ae` (or None) and `.image_res` (resolution of the decoded views)."""
     ck = torch.load(path, map_location=device)
-    model = MiniAtlas(**ck["config"]).to(device).eval()
-    missing, unexpected = model.load_state_dict(ck["ema"], strict=False)
-    assert set(missing) <= {"gen_emb"} and not unexpected, (missing, unexpected)   # older checkpoints
+    if ck.get("arch") == "v5":                            # Atlas-style model, see model5.py / world5.py
+        from .model5 import Atlas5
+        from .vae5 import FluxVAE
+        model = Atlas5(**ck["config"]).to(device).eval().requires_grad_(False)
+        model.load_state_dict(ck["ema"])
+        model.arch, model.phase, model.max_views = "v5", ck.get("phase", 3), ck.get("V", 32)
+        model.vae = FluxVAE(ck.get("vae", "runs/flux2_vae"), device)
+        model.image_res, model.ae = model.res, None
+        model.head3d = None
+        model.distilled = ck.get("distilled")            # few-step student (distill5.py)
+        if "head3d" in ck:                                # Atlas-3D post-training (depth + Gaussians)
+            from .atlas3d import load_head
+            model.head3d = load_head(ck, device)
+        return model
+    else:
+        model = MiniAtlas(**ck["config"]).to(device).eval()
+        missing, unexpected = model.load_state_dict(ck["ema"], strict=False)
+        assert set(missing) <= {"gen_emb"} and not unexpected, (missing, unexpected)   # older checkpoints
+    model.arch = ck.get("arch", "v4")
     model.ae = None
     if "ae" in ck:
         model.ae = AutoEncoder(**ck["ae_config"]).to(device).eval().requires_grad_(False)
@@ -76,19 +92,22 @@ class SpatialMemory:
         dist = (poses[:, :3, 3] - c2w[:3, 3]).norm(dim=-1)
         score = cover + 0.15 * torch.tensor(self.real, device=c2w.device).float() - 0.02 * dist
         order = score.argsort(descending=True).tolist()
+        cover = cover.tolist()
+        pos, fwd = poses[:, :3, 3].cpu().numpy(), poses[:, :3, 2].cpu().numpy()   # the loop runs on the CPU
+        cos10 = math.cos(math.radians(10))
         picked = []
         for i in order:                                   # skip near-duplicates for diversity
             if len(picked) == K:
                 break
-            dup = any((poses[i, :3, 3] - poses[j, :3, 3]).norm() < 0.15
-                      and (poses[i, :3, 2] * poses[j, :3, 2]).sum() > math.cos(math.radians(10))
-                      for j in picked)
+            dup = bool(picked) and bool(((np.linalg.norm(pos[picked] - pos[i], axis=1) < 0.15)
+                                         & (fwd[picked] @ fwd[i] > cos10)).any())
             if not dup and cover[i] > 0.02:
                 picked.append(i)
+        taken = set(picked)
         for i in order:                                   # fill with whatever is closest
             if len(picked) == K:
                 break
-            if i not in picked:
+            if i not in taken:
                 picked.append(i)
         return picked
 

@@ -9,7 +9,8 @@ Controls
   N          new room                     G          toggle ground-truth panel
   P          save fused point cloud (.ply)   Esc     quit
 
-Every move generates a new frame conditioned on the spatially closest memories.
+Every move generates a new frame conditioned on the spatially closest memories (v5: read
+from the KV cache, so earlier views are never recomputed).
 The right-hand map shows the fused 3D point cloud from above, plus the camera path.
 """
 import argparse
@@ -25,6 +26,7 @@ from miniatlas.camera import dec_depth, look_c2w, unproject
 from miniatlas.data import encode_views
 from miniatlas.scene import render, sample_positions, sample_scenes, valid_positions
 from miniatlas.world import SpatialMemory, generate_view, load_model, save_ply, to_model_space
+from miniatlas.world5 import KVWorld
 
 VIEW, SIDE, MAP_M = 512, 256, 12.0
 
@@ -52,10 +54,15 @@ class App:
         self.pos = sample_positions(self.scn, 1)[0, 0]
         self.pos[1] = 1.5
         self.yaw, self.pitch = (torch.rand(()).item() * 2 - 1) * math.pi, 0.0
-        self.mem, self.map_pts, self.path = SpatialMemory(self.model.image_res), [], []
+        self.world = KVWorld(self.model) if self.model.arch == "v5" else None
+        self.mem = self.world.mem if self.world else SpatialMemory(self.model.image_res)
+        self.map_pts, self.path = [], []
         if not self.args.imagine:
             x = self.gt_view()
-            self.mem.add(x, self.c2w(), to_model_space(self.model, x), real=True)
+            if self.world:
+                self.world.observe(x, self.c2w())
+            else:
+                self.mem.add(x, self.c2w(), to_model_space(self.model, x), real=True)
             self.add_map(x, self.c2w())
         self.step()
 
@@ -78,10 +85,14 @@ class App:
     def step(self):
         c2w = self.c2w()
         t0 = time.time()
-        x, lat, self.ctx_idx = generate_view(self.model, self.mem, c2w, K=self.args.K,
-                                             steps=self.args.steps, cfg=self.args.cfg)
+        if self.world:
+            x, self.ctx_idx = self.world.generate(c2w, steps=self.args.steps, cfg=self.args.cfg)
+        else:
+            x, lat, self.ctx_idx = generate_view(self.model, self.mem, c2w, K=self.args.K,
+                                                 steps=self.args.steps, cfg=self.args.cfg)
+            self.mem.add(x, c2w, lat)
+        torch.cuda.synchronize()
         self.gen_ms = (time.time() - t0) * 1000
-        self.mem.add(x, c2w, lat)
         self.add_map(x, c2w)
         self.path.append(self.pos[[0, 2]].cpu().numpy())
         self.cur = x
@@ -114,7 +125,8 @@ class App:
             label = "generated depth"
         screen.blit(self.font.render(label, True, (200, 200, 200)), (x0 + 4, SIDE - 20))
         self.draw_map(screen, x0, SIDE + 8)
-        hud = [f"generated view  |  {self.gen_ms:.0f} ms  |  memory {len(self.mem)} frames  |  ctx {self.ctx_idx}",
+        hud = [f"generated view  |  {self.gen_ms:.0f} ms  |  memory {len(self.mem)} frames  |  "
+               + (f"ctx {self.ctx_idx}" if len(self.ctx_idx) <= 4 else f"{len(self.ctx_idx)} views from KV cache"),
                "WASD/arrows move+turn  QE strafe  RF look  N new  G toggle  P save .ply  Esc quit"]
         for i, s in enumerate(hud):
             screen.blit(self.font.render(s, True, (220, 220, 220)), (8, VIEW + 6 + 18 * i))
@@ -152,8 +164,9 @@ class App:
         print("saved", path)
 
 
-# best first: 128px + 3D cache, 128px, 64px
-DEFAULT_CKPTS = ["runs/latent128_cache/ema.pt", "runs/latent128/ema.pt", "runs/main/ema.pt"]
+# best first
+DEFAULT_CKPTS = ["runs/v5_3d/ema.pt", "runs/v5/ema.pt", "runs/latent128_cache/ema.pt",
+                 "runs/latent128/ema.pt", "runs/main/ema.pt"]
 
 
 def main():
